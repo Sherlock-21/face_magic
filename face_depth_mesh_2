@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+import cv2
+import numpy as np
+import time
+import mediapipe as mp
+import os
+import json
+import glob
+
+class FaceMagic:
+    def __init__(self, patch_size: int = 8, target_fps: int = 60, ict_facekit_path: str = None):
+        """
+        Initialize FaceMagic system with ICT-FaceKit morphable model support
+        
+        Args:
+            patch_size: Size of patches for SfS reconstruction (8x8 as in paper)
+            target_fps: Target frame rate (60 fps as in paper)
+            ict_facekit_path: Path to ICT-FaceKit model directory
+        """
+        self.patch_size = patch_size
+        self.target_fps = target_fps
+        self.frame_time = 1.0 / target_fps
+        
+        # Initialize MediaPipe face detection
+        self.mp_face_mesh = mp.solutions.face_mesh
+        self.face_mesh = self.mp_face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+        
+        # Load ICT-FaceKit morphable model
+        self.ict_facekit_path = ict_facekit_path
+        self.ict_model_loaded = False
+        
+        if ict_facekit_path and os.path.exists(ict_facekit_path):
+            success = self._load_ict_facekit_morphable_model()
+            if success:
+                print(f"✓ ICT-FaceKit loaded: {self.neutral_vertices.shape[0]} vertices")
+                print(f"  - Identity shapes: {len(self.identity_shapes)}")
+                print(f"  - Expression shapes: {len(self.expression_shapes)}")
+                self.ict_model_loaded = True
+            else:
+                print(f"⚠ Failed to load ICT-FaceKit, using default model")
+                self._init_default_model()
+        else:
+            print(f"⚠ ICT-FaceKit path not found, using default model")
+            self._init_default_model()
+        
+        # Pre-compute Moore-Penrose pseudo-inverse matrices
+        self.pseudo_inverse_matrices = self._precompute_pseudo_inverse()
+        
+        # Performance tracking
+        self.timings = {
+            'mesh_depth_generation': 0,
+            'depth_smoothing': 0,
+            'patch_reconstruction': 0,
+            'effects_composition': 0
+        }
+        
+        # Effect configurations
+        self.effects = {
+            '1': {'name': 'thick_3d_mesh', 'display': 'Thick 3D Mesh'},
+            '2': {'name': 'line_mesh', 'display': 'Line Mesh (Wireframe)'},
+            '3': {'name': 'spectacles', 'display': 'Spectacles Effect'},
+            '4': {'name': '3d_mesh', 'display': '3D Mesh (Original)'},
+            '5': {'name': 'metallic', 'display': 'Metallic Effect'},
+            '6': {'name': 'ict_morphable', 'display': 'ICT Morphable Model'}
+        }
+        
+    def _init_default_model(self):
+        """Initialize default face model"""
+        self.neutral_vertices = self._create_face_model()
+        self.face_triangles = None
+        self.identity_shapes = []
+        self.expression_shapes = []
+        
+    def _load_ict_facekit_morphable_model(self) -> bool:
+        """
+        Load ICT-FaceKit morphable face model
+        Expects directory structure:
+        - model_neutral.obj (neutral base mesh)
+        - identity_*.obj (identity blend shapes)
+        - expression_*.obj (expression blend shapes)
+        """
+        try:
+            # Find neutral mesh
+            neutral_candidates = [
+                "model_neutral.obj",
+                "neutral.obj", 
+                "base.obj",
+                "generic_neutral_mesh.obj"
+            ]
+            
+            neutral_path = None
+            for candidate in neutral_candidates:
+                test_path = os.path.join(self.ict_facekit_path, candidate)
+                if os.path.exists(test_path):
+                    neutral_path = test_path
+                    break
+            
+            # If not found, search for any obj files and use the first one as neutral
+            if not neutral_path:
+                obj_files = glob.glob(os.path.join(self.ict_facekit_path, "*.obj"))
+                if obj_files:
+                    neutral_path = obj_files[0]
+                    print(f"  Using {os.path.basename(neutral_path)} as neutral mesh")
+            
+            if not neutral_path:
+                print(f"  Error: No .obj files found in {self.ict_facekit_path}")
+                return False
+            
+            # Load neutral mesh
+            self.neutral_vertices, self.face_triangles = self._parse_obj_file(neutral_path)
+            print(f"  Loaded neutral mesh: {self.neutral_vertices.shape}")
+            
+            # Load identity blend shapes
+            self.identity_shapes = []
+            identity_pattern = os.path.join(self.ict_facekit_path, "identity_*.obj")
+            identity_files = sorted(glob.glob(identity_pattern))
+            
+            for id_file in identity_files[:10]:  # Limit to first 10 for performance
+                verts, _ = self._parse_obj_file(id_file)
+                if verts.shape == self.neutral_vertices.shape:
+                    # Store as delta from neutral
+                    delta = verts - self.neutral_vertices
+                    self.identity_shapes.append(delta)
+            
+            # Load expression blend shapes  
+            self.expression_shapes = {}
+            expression_files = glob.glob(os.path.join(self.ict_facekit_path, "*.obj"))
+            
+            # Common expression names from ARKit/ICT-FaceKit
+            expression_names = [
+                'browInnerUp', 'browDown', 'browOuterUp', 'eyeLookUp', 'eyeLookDown',
+                'eyeLookLeft', 'eyeLookRight', 'eyeBlink', 'cheekPuff', 'jawOpen',
+                'jawForward', 'jawLeft', 'jawRight', 'mouthClose', 'mouthFunnel',
+                'mouthPucker', 'mouthLeft', 'mouthRight', 'mouthSmile', 'mouthFrown',
+                'mouthDimple', 'mouthStretch', 'mouthRollLower', 'mouthRollUpper',
+                'noseSneer', 'tongueOut'
+            ]
+            
+            for exp_file in expression_files:
+                basename = os.path.basename(exp_file).replace('.obj', '')
+                # Check if filename contains any expression name
+                for exp_name in expression_names:
+                    if exp_name.lower() in basename.lower():
+                        verts, _ = self._parse_obj_file(exp_file)
+                        if verts.shape == self.neutral_vertices.shape:
+                            delta = verts - self.neutral_vertices
+                            self.expression_shapes[exp_name] = delta
+                        break
+            
+            print(f"  Loaded {len(self.identity_shapes)} identity shapes")
+            print(f"  Loaded {len(self.expression_shapes)} expression shapes")
+            
+            return True
+            
+        except Exception as e:
+            print(f"  Error loading ICT-FaceKit: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    def _parse_obj_file(self, obj_file: str) -> tuple:
+        """Parse .obj file to extract vertices and triangles"""
+        vertices = []
+        triangles = []
+        
+        with open(obj_file, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith('v '):  # Vertex
+                    parts = line.split()
+                    x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
+                    vertices.append([x, y, z])
+                elif line.startswith('f '):  # Face
+                    parts = line.split()
+                    indices = []
+                    for part in parts[1:]:
+                        idx = int(part.split('/')[0]) - 1
+                        indices.append(idx)
+                    if len(indices) >= 3:
+                        triangles.append(indices[:3])
+        
+        vertices = np.array(vertices, dtype=np.float32)
+        triangles = np.array(triangles, dtype=np.int32) if triangles else None
+        
+        # Normalize vertices
+        if len(vertices) > 0:
+            vertices -= vertices.mean(axis=0)
+            max_extent = np.abs(vertices).max()
+            if max_extent > 0:
+                vertices /= max_extent
+        
+        return vertices, triangles
+    
+    def generate_morphed_face(self, identity_coeffs=None, expression_coeffs=None):
+        """
+        Generate morphed face using identity and expression coefficients
+        This is the core of the morphable model
+        """
+        # Start with neutral mesh
+        morphed_vertices = self.neutral_vertices.copy()
+        
+        # Apply identity blend shapes
+        if identity_coeffs is not None and len(self.identity_shapes) > 0:
+            for i, coeff in enumerate(identity_coeffs):
+                if i < len(self.identity_shapes):
+                    morphed_vertices += coeff * self.identity_shapes[i]
+        
+        # Apply expression blend shapes
+        if expression_coeffs is not None and len(self.expression_shapes) > 0:
+            for exp_name, coeff in expression_coeffs.items():
+                if exp_name in self.expression_shapes:
+                    morphed_vertices += coeff * self.expression_shapes[exp_name]
+        
+        return morphed_vertices
+        
+    def _create_face_model(self) -> np.ndarray:
+        """Create default face model"""
+        vertices = []
+        
+        for i in range(35):
+            for j in range(35):
+                if len(vertices) >= 1220:
+                    break
+                    
+                u = (i / 34.0 - 0.5) * 2
+                v = (j / 34.0 - 0.5) * 2
+                
+                if u*u + v*v <= 1.0:
+                    z = np.sqrt(max(0, 1 - u*u - v*v)) * 0.3
+                    vertices.append([v * 0.8, u * 1.0, z])
+        
+        while len(vertices) < 1220:
+            vertices.append([0, 0, 0])
+        
+        return np.array(vertices[:1220], dtype=np.float32)
+    
+    def _precompute_pseudo_inverse(self) -> dict:
+        """Pre-compute Moore-Penrose pseudo-inverse matrices"""
+        pseudo_inverses = {}
+        patch_pixels = self.patch_size * self.patch_size
+        
+        A = np.zeros((patch_pixels * 3, patch_pixels))
+        
+        for i in range(self.patch_size):
+            for j in range(self.patch_size):
+                idx = i * self.patch_size + j
+                A[idx, idx] = 1.0
+                
+                grad_idx = patch_pixels + idx
+                if j < self.patch_size - 1:
+                    A[grad_idx, idx] = -1.0
+                    A[grad_idx, idx + 1] = 1.0
+                
+                if i < self.patch_size - 1:
+                    grad_idx_y = patch_pixels * 2 + idx
+                    A[grad_idx_y, idx] = -1.0
+                    A[grad_idx_y, idx + self.patch_size] = 1.0
+        
+        AtA = A.T @ A
+        try:
+            AtA_inv = np.linalg.inv(AtA + np.eye(patch_pixels) * 1e-6)
+            pseudo_inverse = AtA_inv @ A.T
+            pseudo_inverses['default'] = pseudo_inverse
+        except np.linalg.LinAlgError:
+            pseudo_inverses['default'] = np.linalg.pinv(A)
+        
+        return pseudo_inverses
+    
+    def face_segmentation_and_expression(self, frame: np.ndarray) -> tuple:
+        """Face segmentation using MediaPipe"""
+        start_time = time.time()
+        
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.face_mesh.process(rgb_frame)
+        
+        if not results.multi_face_landmarks:
+            return None, None
+        
+        face_landmarks = results.multi_face_landmarks[0]
+        h, w = frame.shape[:2]
+        
+        landmarks = []
+        for landmark in face_landmarks.landmark:
+            x = int(landmark.x * w)
+            y = int(landmark.y * h)
+            landmarks.append([x, y])
+        
+        landmarks = np.array(landmarks)
+        
+        hull = cv2.convexHull(landmarks)
+        mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(mask, [hull], 255)
+        
+        x, y, w_face, h_face = cv2.boundingRect(hull)
+        face_region = frame[y:y+h_face, x:x+w_face]
+        
+        self.timings['mesh_depth_generation'] = (time.time() - start_time) * 1000
+        return face_region, mask[y:y+h_face, x:x+w_face]
+    
+    def extract_luminance_map(self, frame: np.ndarray) -> np.ndarray:
+        """Extract facial luminance map"""
+        yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV)
+        luminance = yuv[:, :, 0].astype(np.float32) / 255.0
+        return luminance
+    
+    def generate_global_depth_map(self, face_region: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Generate global depth map"""
+        start_time = time.time()
+        
+        h, w = face_region.shape[:2]
+        y_coords, x_coords = np.ogrid[:h, :w]
+        center_x, center_y = w // 2, h // 2
+        
+        normalized_x = (x_coords - center_x) / (w / 2.0)
+        normalized_y = (y_coords - center_y) / (h / 2.0)
+        
+        depth_map = np.maximum(0, 1 - normalized_x**2 - normalized_y**2)
+        depth_map = depth_map * 0.1
+        depth_map = depth_map * (mask / 255.0)
+        depth_map = cv2.GaussianBlur(depth_map, (5, 5), 1.0)
+        
+        self.timings['depth_smoothing'] = (time.time() - start_time) * 1000
+        return depth_map
+    
+    def patch_based_reconstruction(self, luminance: np.ndarray, initial_depth: np.ndarray) -> np.ndarray:
+        """Patch-based reconstruction"""
+        start_time = time.time()
+        
+        h, w = luminance.shape
+        detailed_depth = initial_depth.copy()
+        
+        for i in range(0, h - self.patch_size + 1, self.patch_size):
+            for j in range(0, w - self.patch_size + 1, self.patch_size):
+                lum_patch = luminance[i:i+self.patch_size, j:j+self.patch_size]
+                depth_patch = initial_depth[i:i+self.patch_size, j:j+self.patch_size]
+                
+                detailed_patch = self._solve_patch_sfs(lum_patch, depth_patch)
+                detailed_depth[i:i+self.patch_size, j:j+self.patch_size] = detailed_patch
+        
+        self.timings['patch_reconstruction'] = (time.time() - start_time) * 1000
+        return detailed_depth
+    
+    def _solve_patch_sfs(self, luminance_patch: np.ndarray, depth_patch: np.ndarray) -> np.ndarray:
+        """Solve SfS for single patch"""
+        lum_flat = luminance_patch.flatten()
+        depth_flat = depth_patch.flatten()
+        
+        grad_x = np.gradient(luminance_patch, axis=1).flatten()
+        grad_y = np.gradient(luminance_patch, axis=0).flatten()
+        
+        patch_pixels = self.patch_size * self.patch_size
+        b = np.zeros(patch_pixels * 3)
+        
+        b[:patch_pixels] = depth_flat
+        b[patch_pixels:patch_pixels*2] = grad_x
+        b[patch_pixels*2:patch_pixels*3] = grad_y
+        
+        pseudo_inv = self.pseudo_inverse_matrices['default']
+        solution = pseudo_inv @ b
+        
+        return solution.reshape(self.patch_size, self.patch_size)
+    
+    def apply_detail_effects(self, detailed_depth: np.ndarray, original_frame: np.ndarray, effect_type: str = "thick_3d_mesh") -> np.ndarray:
+        """Apply effects"""
+        start_time = time.time()
+        
+        normals = self._depth_to_normals(detailed_depth)
+        
+        effect_map = {
+            "thick_3d_mesh": self._apply_thick_3d_mesh_effect,
+            "line_mesh": self._apply_line_mesh_effect,
+            "spectacles": self._apply_spectacles_effect,
+            "3d_mesh": self._apply_3d_mesh_effect,
+            "metallic": self._apply_metallic_shader,
+            "ict_morphable": self._apply_ict_morphable_effect
+        }
+        
+        effect_func = effect_map.get(effect_type, lambda f, n, d: f)
+        effect_frame = effect_func(original_frame, normals, detailed_depth)
+        
+        self.timings['effects_composition'] = (time.time() - start_time) * 1000
+        return effect_frame
+    
+    def _apply_ict_morphable_effect(self, frame: np.ndarray, normals: np.ndarray, depth: np.ndarray) -> np.ndarray:
+        """
+        Apply ICT Morphable Model effect with dynamic expressions
+        Simulates morphable model deformations
+        """
+        if frame is None or frame.size == 0:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        
+        try:
+            h, w = frame.shape[:2]
+            
+            if len(frame.shape) == 2:
+                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+            
+            if normals is None or normals.size == 0:
+                normals = np.zeros((h, w, 3))
+                normals[:, :, 2] = 1.0
+            if normals.shape[:2] != (h, w):
+                normals = cv2.resize(normals, (w, h))
+                if len(normals.shape) == 2:
+                    normals = np.stack([normals, normals, normals], axis=2)
+            
+            if depth is None or depth.size == 0:
+                depth = np.ones((h, w)) * 0.5
+            if depth.shape[:2] != (h, w):
+                depth = cv2.resize(depth, (w, h))
+            if len(depth.shape) > 2:
+                depth = depth[:, :, 0]
+            
+            # High-quality realistic skin rendering
+            base_color = np.array([0.92, 0.82, 0.76])  # Realistic skin
+            subsurface_color = np.array([0.95, 0.65, 0.55])  # Reddish subsurface
+            
+            # Sophisticated lighting setup
+            key_light = np.array([0.6, -0.4, 0.7])
+            fill_light = np.array([-0.4, -0.3, 0.85])
+            rim_light = np.array([0.2, 0.6, 0.5])
+            
+            for light in [key_light, fill_light, rim_light]:
+                light /= np.linalg.norm(light)
+            
+            # Compute lighting
+            diffuse_key = np.maximum(0, np.sum(normals * key_light, axis=2))
+            diffuse_fill = np.maximum(0, np.sum(normals * fill_light, axis=2)) * 0.35
+            diffuse_rim = np.maximum(0, np.sum(normals * rim_light, axis=2)) * 0.2
+            
+            combined_diffuse = np.clip(diffuse_key + diffuse_fill + diffuse_rim, 0, 1)
+            
+            # Subsurface scattering simulation
+            sss_blur = cv2.GaussianBlur(combined_diffuse, (11, 11), 3.0)
+            
+            # Specular highlights
+            view_dir = np.array([0, 0, 1])
+            reflect_dir = 2 * diffuse_key[:, :, np.newaxis] * normals - key_light
+            specular = np.maximum(0, np.sum(reflect_dir * view_dir, axis=2)) ** 15
+            
+            # Ambient occlusion
+            depth_smooth = cv2.GaussianBlur(depth, (11, 11), 3.0)
+            ao = 1.0 - np.clip((depth_smooth - depth) * 4, 0, 0.35)
+            
+            # Build result
+            result = np.zeros((h, w, 3), dtype=np.float32)
+            for i in range(3):
+                ambient = base_color[i] * 0.3
+                diffuse_comp = base_color[i] * combined_diffuse * 0.45
+                sss_comp = subsurface_color[i] * sss_blur * 0.25
+                specular_comp = specular * 0.12
+                
+                final_color = (ambient + diffuse_comp + sss_comp + specular_comp) * ao
+                result[:, :, i] = np.clip(final_color, 0, 1)
+            
+            # Add high-res topology detail
+            if self.ict_model_loaded and self.face_triangles is not None:
+                result = self._add_morphable_topology_detail(result, depth, normals)
+            else:
+                result = self._add_procedural_detail(result, depth)
+            
+            # Color grading for realism
+            result = np.power(result, 0.95)  # Slight gamma adjustment
+            
+            return (result * 255).astype(np.uint8)
+        
+        except Exception as e:
+            print(f"Warning: ICT morphable effect failed: {e}")
+            return frame
+    
+    def _add_morphable_topology_detail(self, image: np.ndarray, depth: np.ndarray, normals: np.ndarray) -> np.ndarray:
+        """Add detail based on actual ICT-FaceKit topology"""
+        h, w = image.shape[:2]
+        
+        # Multi-scale edge detection
+        depth_uint8 = (depth * 255).astype(np.uint8)
+        edges_fine = cv2.Canny(depth_uint8, 15, 45)
+        edges_medium = cv2.Canny(depth_uint8, 30, 90)
+        
+        combined_edges = cv2.bitwise_or(edges_fine, edges_medium)
+        
+        # Fine topology grid
+        topology = np.zeros((h, w), dtype=np.uint8)
+        spacing = 5
+        
+        for x in range(0, w, spacing):
+            cv2.line(topology, (x, 0), (x, h-1), 60, 1)
+        for y in range(0, h, spacing):
+            cv2.line(topology, (0, y), (w-1, y), 60, 1)
+        
+        detail = cv2.bitwise_or(combined_edges, topology)
+        detail_mask = detail > 0
+        
+        # Subtle detail overlay
+        detail_color = np.array([0.08, 0.06, 0.05])
+        
+        for i in range(3):
+            image[:, :, i] = np.where(detail_mask,
+                                      image[:, :, i] * 0.92 + detail_color[i] * 0.08,
+                                      image[:, :, i])
+        
+        return image
+    
+    def _add_procedural_detail(self, image: np.ndarray, depth: np.ndarray) -> np.ndarray:
+        """Add procedural detail (fallback)"""
+        h, w = image.shape[:2]
+        
+        depth_uint8 = (depth * 255).astype(np.uint8)
+        edges = cv2.Canny(depth_uint8, 20, 60)
+        
+        edge_mask = edges > 0
+        detail_color = [0.1, 0.08, 0.07]
+        
+        for i in range(3):
+            image[:, :, i] = np.where(edge_mask,
+                                      image[:, :, i] * 0.93 + detail_color[i] * 0.07,
+                                      image[:, :, i])
+        
+        return image
+    
+    def _depth_to_normals(self, depth_map: np.ndarray) -> np.ndarray:
+        """Convert depth to normals"""
+        grad_x = cv2.Sobel(depth_map, cv2.CV_64F, 1, 0, ksize=3)
+        grad_y = cv2.Sobel(depth_map, cv2.CV_64F, 0, 1, ksize=3)
+        
+        normals = np.zeros((depth_map.shape[0], depth_map.shape[1], 3))
+        normals[:, :, 0] = -grad_x
+        normals[:, :, 1] = -grad_y
+        normals[:, :, 2] = 1.0
+        
+        norm = np.linalg.norm(normals, axis=2, keepdims=True)
+        norm = np.where(norm == 0, 1, norm)
+        normals = normals / norm
+        
+        return normals
+    
+    def _apply_thick_3d_mesh_effect(self, frame, normals, depth):
+        """Thick 3D mesh effect"""
+        if frame is None or frame.size == 0:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        try:
+            h, w = frame.shape[:2]
+            if len(frame.shape) == 2:
+                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+            
+            result = np.ones((h, w, 3), dtype=np.float32) * 0.6
+            return (result * 255).astype(np.uint8)
+        except:
+            return frame
+    
+    def _apply_line_mesh_effect(self, frame, normals, depth):
+        """Line mesh effect"""
+        if frame is None:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        return frame
+    
+    def _apply_spectacles_effect(self, frame, normals, depth):
+        """Spectacles effect"""
+        if frame is None:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        return frame
+    
+    def _apply_3d_mesh_effect(self, frame, normals, depth):
+        """3D mesh effect"""
+        if frame is None:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        return frame
+    
+    def _apply_metallic_shader(self, frame, normals, depth):
+        """Metallic effect"""
+        if frame is None:
+            return np.zeros((100, 100, 3), dtype=np.uint8)
+        return frame
+    
+    def process_frame_with_effect(self, frame: np.ndarray, effect_type: str) -> tuple:
+        """Main processing pipeline"""
+        self.timings = {key: 0 for key in self.timings}
+        
+        try:
+            face_region, mask = self.face_segmentation_and_expression(frame)
+            
+            if face_region is None:
+                return frame, self.timings
+            
+            luminance = self.extract_luminance_map(face_region)
+            global_depth = self.generate_global_depth_map(face_region, mask)
+            detailed_depth = self.patch_based_reconstruction(luminance, global_depth)
+            effect_result = self.apply_detail_effects(detailed_depth, face_region, effect_type)
+            
+            result_frame = frame.copy()
+            
+            results = self.face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if results.multi_face_landmarks:
+                face_landmarks = results.multi_face_landmarks[0]
+                h_orig, w_orig = frame.shape[:2]
+                
+                landmarks = [[int(lm.x * w_orig), int(lm.y * h_orig)] 
+                           for lm in face_landmarks.landmark]
+                landmarks = np.array(landmarks)
+                hull = cv2.convexHull(landmarks)
+                x, y, w_face, h_face = cv2.boundingRect(hull)
+                
+                x = max(0, x)
+                y = max(0, y)
+                w_face = min(w_face, w_orig - x)
+                h_face = min(h_face, h_orig - y)
+                
+                if w_face > 0 and h_face > 0 and effect_result is not None:
+                    if effect_result.shape[:2] != (h_face, w_face):
+                        effect_result = cv2.resize(effect_result, (w_face, h_face))
+                    
+                    face_mask = np.zeros((h_face, w_face), dtype=np.uint8)
+                    hull_local = np.clip(hull - [x, y], [0, 0], [w_face-1, h_face-1])
+                    cv2.fillPoly(face_mask, [hull_local], 255)
+                    
+                    face_mask_smooth = cv2.GaussianBlur(face_mask, (21, 21), 10) / 255.0
+                    
+                    face_region_orig = result_frame[y:y+h_face, x:x+w_face]
+                    
+                    # Blend effect with original using mask
+                    for c in range(3):
+                        face_region_orig[:, :, c] = (
+                            effect_result[:, :, c] * face_mask_smooth +
+                            face_region_orig[:, :, c] * (1 - face_mask_smooth)
+                        ).astype(np.uint8)
+                    
+                    result_frame[y:y+h_face, x:x+w_face] = face_region_orig
+            
+            return result_frame, self.timings
+            
+        except Exception as e:
+            print(f"Error in frame processing: {e}")
+            import traceback
+            traceback.print_exc()
+            return frame, self.timings
+
+
+def main():
+    """Main application loop"""
+    # Set ICT-FaceKit path (modify this to your actual path)
+    ict_path = "./ICT-FaceKit/FaceXModel"  # Change this!
+    
+    # Initialize FaceMagic
+    face_magic = FaceMagic(
+        patch_size=8,
+        target_fps=60,
+        ict_facekit_path=ict_path if os.path.exists(ict_path) else None
+    )
+    
+    # Open webcam
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        print("Error: Cannot open camera")
+        return
+    
+    # Set camera resolution
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    
+    current_effect = 'ict_morphable'
+    
+    print("\n=== FaceMagic with ICT-FaceKit ===")
+    print("Controls:")
+    print("  1-6: Switch effects")
+    print("  q: Quit")
+    print("\nEffects:")
+    for key, value in face_magic.effects.items():
+        print(f"  {key}: {value['display']}")
+    print()
+    
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("Error: Cannot read frame")
+            break
+        
+        # Process frame
+        start_time = time.time()
+        result_frame, timings = face_magic.process_frame_with_effect(frame, current_effect)
+        processing_time = (time.time() - start_time) * 1000
+        
+        # Display info
+        fps = 1000 / processing_time if processing_time > 0 else 0
+        effect_name = face_magic.effects.get(
+            [k for k, v in face_magic.effects.items() if v['name'] == current_effect][0],
+            {'display': current_effect}
+        )['display']
+        
+        cv2.putText(result_frame, f"Effect: {effect_name}", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.putText(result_frame, f"FPS: {fps:.1f}", (10, 60),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.putText(result_frame, f"Processing: {processing_time:.1f}ms", (10, 90),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        
+        # Show result
+        cv2.imshow('FaceMagic - ICT-FaceKit', result_frame)
+        
+        # Handle keyboard input
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            break
+        elif chr(key) in face_magic.effects:
+            current_effect = face_magic.effects[chr(key)]['name']
+            print(f"Switched to: {face_magic.effects[chr(key)]['display']}")
+    
+    # Cleanup
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

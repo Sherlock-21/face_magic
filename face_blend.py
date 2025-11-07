@@ -953,8 +953,8 @@ def main():
     
     try:
         # Run real-time processing with video file or camera
-        # face_magic.run_realtime(video_path="face.mp4")  # Change path or comment for camera
-        face_magic.run_realtime()  # For camera (uncomment this line and comment above)
+        face_magic.run_realtime(video_path="face.mp4")  # Change path or comment for camera
+        # face_magic.run_realtime()  # For camera (uncomment this line and comment above)
     except KeyboardInterrupt:
         print("\nFaceMagic Enhanced stopped by user")
     except Exception as e:
